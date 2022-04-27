@@ -7,7 +7,7 @@
  * @flow strict
  */
 
-import type {LexicalEditor, NodeKey} from 'lexical';
+import type {EditorState, LexicalEditor, NodeKey} from 'lexical';
 
 import './CommentPlugin.css';
 
@@ -15,10 +15,17 @@ import AutoFocusPlugin from '@lexical/react/LexicalAutoFocusPlugin';
 import LexicalComposer from '@lexical/react/LexicalComposer';
 import {useLexicalComposerContext} from '@lexical/react/LexicalComposerContext';
 import {HistoryPlugin} from '@lexical/react/LexicalHistoryPlugin';
+import LexicalOnChangePlugin from '@lexical/react/LexicalOnChangePlugin';
 import PlainTextPlugin from '@lexical/react/LexicalPlainTextPlugin';
 import {createDOMRange, createRectsFromDOMRange} from '@lexical/selection';
+import {$isRootTextContentEmpty, $rootTextContentCurry} from '@lexical/text';
 import {mergeRegister} from '@lexical/utils';
-import {$getSelection, $isRangeSelection, $isTextNode} from 'lexical';
+import {
+  $getSelection,
+  $isRangeSelection,
+  $isTextNode,
+  KEY_ESCAPE_COMMAND,
+} from 'lexical';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import * as React from 'react';
 // $FlowFixMe: Flow doesn't see react-dom module
@@ -34,6 +41,14 @@ export type CommentContextType = {
   isActive: boolean,
   setActive: (val: boolean) => void,
 };
+
+export type Comment = {
+  author: string,
+  content: string,
+  timeStamp: number,
+};
+export type Thread = {comments: Array<Comment>, id: string};
+export type Comments = Array<Thread | Comment>;
 
 function AddCommentBox({
   anchorKey,
@@ -70,7 +85,33 @@ function AddCommentBox({
   );
 }
 
-function PlainTextEditor() {
+function EscapeHandlerPlugin({
+  onEscape,
+}: {
+  onEscape: (KeyboardEvent) => boolean,
+}): null {
+  const [editor] = useLexicalComposerContext();
+
+  useEffect(() => {
+    return editor.registerCommand(
+      KEY_ESCAPE_COMMAND,
+      (event: KeyboardEvent) => {
+        return onEscape(event);
+      },
+      2,
+    );
+  }, [editor, onEscape]);
+
+  return null;
+}
+
+function PlainTextEditor({
+  onEscape,
+  onChange,
+}: {
+  onChange: (EditorState, LexicalEditor) => void,
+  onEscape: (KeyboardEvent) => boolean,
+}) {
   const initialConfig = {
     namespace: 'CommentEditor',
     nodes: [],
@@ -90,14 +131,26 @@ function PlainTextEditor() {
           }
           placeholder={placeholder}
         />
+        <LexicalOnChangePlugin onChange={onChange} />
         <HistoryPlugin />
         <AutoFocusPlugin />
+        <EscapeHandlerPlugin onEscape={onEscape} />
       </div>
     </LexicalComposer>
   );
 }
 
-function CommentInputBox({editor}: {editor: LexicalEditor}) {
+function CommentInputBox({
+  editor,
+  cancelAddComment,
+  submitAddComment,
+}: {
+  cancelAddComment: () => void,
+  editor: LexicalEditor,
+  submitAddComment: (string) => void,
+}) {
+  const [content, setContent] = useState('');
+  const [canSubmit, setCanSubmit] = useState(false);
   const boxRef = useRef(null);
   const selectionState = useMemo(
     () => ({
@@ -123,10 +176,15 @@ function CommentInputBox({editor}: {editor: LexicalEditor}) {
         );
         const boxElem = boxRef.current;
         if (range !== null && boxElem !== null) {
-          const {left, width, bottom} = range.getBoundingClientRect();
-          boxElem.style.left = `${left + width / 2 - 125}px`;
-          boxElem.style.top = `${bottom + 20}px`;
+          const {left, bottom, width} = range.getBoundingClientRect();
           const selectionRects = createRectsFromDOMRange(editor, range);
+          let correctedLeft =
+            selectionRects.length === 1 ? left + width / 2 - 125 : left - 125;
+          if (correctedLeft < 10) {
+            correctedLeft = 10;
+          }
+          boxElem.style.left = `${correctedLeft}px`;
+          boxElem.style.top = `${bottom + 20}px`;
           const selectionRectsLength = selectionRects.length;
           const {elements, container} = selectionState;
           const elementsLength = elements.length;
@@ -173,18 +231,43 @@ function CommentInputBox({editor}: {editor: LexicalEditor}) {
     };
   }, [updateLocation]);
 
+  const onEscape = (event: KeyboardEvent): boolean => {
+    event.preventDefault();
+    cancelAddComment();
+    return true;
+  };
+
+  const onChange = useCallback(
+    (editorState: EditorState, _editor: LexicalEditor) => {
+      editorState.read(() => {
+        setContent($rootTextContentCurry());
+        setCanSubmit(!$isRootTextContentEmpty(_editor.isComposing(), true));
+      });
+    },
+    [],
+  );
+
+  const submitComment = () => {
+    if (canSubmit) {
+      submitAddComment(content);
+    }
+  };
+
   return (
     <div className="CommentPlugin_CommentInputBox" ref={boxRef}>
-      <PlainTextEditor />
+      <PlainTextEditor onEscape={onEscape} onChange={onChange} />
       <div className="CommentPlugin_CommentInputBox_Buttons">
         <Button
-          onClick={() => {}}
+          onClick={cancelAddComment}
           className="CommentPlugin_CommentInputBox_Button">
           Cancel
         </Button>
         <Button
-          onClick={() => {}}
-          className="CommentPlugin_CommentInputBox_Button primary">
+          onClick={submitComment}
+          disabled={!canSubmit}
+          className={`CommentPlugin_CommentInputBox_Button ${
+            canSubmit ? 'primary' : 'disabled'
+          }`}>
           Comment
         </Button>
       </div>
@@ -192,10 +275,47 @@ function CommentInputBox({editor}: {editor: LexicalEditor}) {
   );
 }
 
-export function CommentPlugin(): null {
+export function CommentPlugin({
+  initialComments,
+}: {
+  initialComments?: Comments,
+}): React$Node {
   const [editor] = useLexicalComposerContext();
+  const commentMap = useMemo<Map<string, Set<NodeKey>>>(() => {
+    const map = new Map();
+    if (initialComments !== undefined) {
+      // TODO populate map
+    }
+    return map;
+  }, [initialComments]);
+  const [comments, setComments] = useState<Comments>(initialComments || []);
   const [activeAnchorKey, setActiveAnchorKey] = useState(null);
   const [showCommentInput, setShowCommentInput] = useState(false);
+  const [showComments, setShowComments] = useState(false);
+
+  const cancelAddComment = useCallback(() => {
+    editor.update(() => {
+      const selection = $getSelection();
+      // Restore selection
+      if (selection !== null) {
+        selection.dirty = true;
+      }
+    });
+    setShowCommentInput(false);
+  }, [editor]);
+
+  const submitAddComment = useCallback((content: string) => {
+    const timeStamp = performance.now();
+    setComments((_comments) => {
+      const nextComments = Array.from(_comments);
+      nextComments.push({
+        author: '',
+        content,
+        timeStamp,
+      });
+      return nextComments;
+    });
+  }, []);
 
   useEffect(() => {
     return mergeRegister(
@@ -226,20 +346,33 @@ export function CommentPlugin(): null {
     setShowCommentInput(true);
   };
 
-  if (showCommentInput) {
-    return createPortal(<CommentInputBox editor={editor} />, document.body);
-  }
-
-  if (activeAnchorKey === null) {
-    return null;
-  }
-
-  return createPortal(
-    <AddCommentBox
-      anchorKey={activeAnchorKey}
-      editor={editor}
-      onAddComment={onAddComment}
-    />,
-    document.body,
+  return (
+    <>
+      {showCommentInput &&
+        createPortal(
+          <CommentInputBox
+            editor={editor}
+            cancelAddComment={cancelAddComment}
+            submitAddComment={submitAddComment}
+          />,
+          document.body,
+        )}
+      {activeAnchorKey !== null &&
+        !showCommentInput &&
+        createPortal(
+          <AddCommentBox
+            anchorKey={activeAnchorKey}
+            editor={editor}
+            onAddComment={onAddComment}
+          />,
+          document.body,
+        )}
+      {createPortal(
+        <Button className="CommentPlugin_ShowCommentsButton" onClick={() => {}}>
+          <i className="comments" />
+        </Button>,
+        document.body,
+      )}
+    </>
   );
 }
